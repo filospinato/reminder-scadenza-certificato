@@ -11,6 +11,17 @@ from .models import CandidatoNotifica
 from .registry import RecordNotifica, StatoNotifica
 
 MAX_TENTATIVI_INVIO = 3
+# Marcatore nella colonna errore delle sole FAILED_RETRYABLE con mancata consegna certa.
+# Il numero della prenotazione resta leggibile anche dalle versioni precedenti.
+_PRENOTAZIONE_RILASCIATA = "PRENOTAZIONE_RILASCIATA | "
+
+
+def _prossimo_tentativo(riga: RigaNotifica) -> int:
+    if riga.stato is StatoNotifica.FAILED_RETRYABLE and (riga.errore or "").startswith(
+        _PRENOTAZIONE_RILASCIATA
+    ):
+        return riga.tentativi
+    return riga.tentativi + 1
 
 
 class ErroreRegistroPersistente(RuntimeError):
@@ -39,13 +50,13 @@ class RegistroPersistente:
         esistente = self.archivio.ottieni(_chiave(notification_id))
         return esistente is None or (
             esistente.stato is StatoNotifica.FAILED_RETRYABLE
-            and esistente.tentativi < self.massimo_tentativi
+            and not self.tentativi_esauriti(esistente)
         )
 
     def tentativi_esauriti(self, riga: RigaNotifica) -> bool:
         return (
             riga.stato is StatoNotifica.FAILED_RETRYABLE
-            and riga.tentativi >= self.massimo_tentativi
+            and _prossimo_tentativo(riga) > self.massimo_tentativi
         )
 
     def prenota(
@@ -76,17 +87,15 @@ class RegistroPersistente:
             raise ErroreRegistroPersistente(
                 f"{candidato.notification_id}: stato {esistente.stato} non prenotabile"
             )
-        if esistente.tentativi >= self.massimo_tentativi:
+        if self.tentativi_esauriti(esistente):
             raise ErroreRegistroPersistente("numero massimo di tentativi raggiunto")
         if istante < esistente.aggiornato_il:
-            raise ErroreRegistroPersistente(
-                "l'istante non può precedere l'ultimo aggiornamento"
-            )
+            raise ErroreRegistroPersistente("l'istante non può precedere l'ultimo aggiornamento")
         _verifica_identita(candidato, esistente)
         record = RecordNotifica(
             notification_id=esistente.notification_id,
             stato=StatoNotifica.SENDING,
-            tentativi=esistente.tentativi + 1,
+            tentativi=_prossimo_tentativo(esistente),
             creato_il=esistente.creato_il,
             aggiornato_il=istante,
         )
@@ -124,6 +133,20 @@ class RegistroPersistente:
             nuovo_stato=StatoNotifica.FAILED_RETRYABLE,
             ora=ora,
             errore=_dettaglio(errore, "errore"),
+        )
+
+    def segna_servizio_non_disponibile(
+        self,
+        candidato: CandidatoNotifica,
+        *,
+        errore: str,
+        ora: datetime | None = None,
+    ) -> RigaNotifica:
+        """Rilascia solo la prenotazione corrente dopo un mancato invio certo."""
+        return self.segna_errore_retryable(
+            candidato,
+            errore=_PRENOTAZIONE_RILASCIATA + _dettaglio(errore, "errore"),
+            ora=ora,
         )
 
     def segna_errore_permanente(
@@ -175,9 +198,7 @@ class RegistroPersistente:
                 f"transizione da {esistente.stato} a {nuovo_stato} non valida"
             )
         if istante < esistente.aggiornato_il:
-            raise ErroreRegistroPersistente(
-                "l'istante non può precedere l'ultimo aggiornamento"
-            )
+            raise ErroreRegistroPersistente("l'istante non può precedere l'ultimo aggiornamento")
         _verifica_identita(candidato, esistente)
         record = RecordNotifica(
             notification_id=esistente.notification_id,

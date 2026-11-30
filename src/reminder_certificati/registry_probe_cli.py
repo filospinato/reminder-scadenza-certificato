@@ -7,7 +7,7 @@ from importlib.metadata import version
 from typing import Mapping
 
 from .google_runtime import ConfigurazioneRisorseGoogle, costruisci_servizio_sheets
-from .monitoring import sanitizza_messaggio
+from .diagnostics import REGISTRY_ERROR, diagnostica_google, pubblica
 from .notifications_sheets import ArchivioNotificheGoogleSheets, TrasportoNotificheGoogleApi
 from .registry_probe import esegui_collaudo_registro_sintetico
 
@@ -58,10 +58,8 @@ def main() -> int:
     try:
         return run(ambiente=os.environ)
     except Exception as exc:
-        dettaglio = sanitizza_messaggio(str(exc))
-        raise SystemExit(
-            f"Errore collaudo registro: {type(exc).__name__}: {dettaglio}"
-        ) from exc
+        pubblica(diagnostica_google(exc, fase="collaudo", fallback=REGISTRY_ERROR))
+        return 2
 
 
 def _versione() -> str:

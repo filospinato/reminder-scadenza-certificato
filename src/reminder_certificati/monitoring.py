@@ -41,6 +41,7 @@ class MetricheEsecuzione:
     automazione_attiva: bool = False
     versione_app: str = ""
     codice_errore: str = ""
+    dettaglio_errore: str = ""
 
     def come_righe(self) -> tuple[tuple[str, str, str], ...]:
         return (
@@ -89,7 +90,7 @@ class MetricheEsecuzione:
             (
                 "codice_errore",
                 self.codice_errore,
-                "Codice sintetico dell'eventuale errore fatale.",
+                self.dettaglio_errore or "Diagnostica principale dell’esecuzione.",
             ),
         )
 

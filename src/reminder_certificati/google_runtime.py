@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
@@ -77,6 +78,10 @@ COLONNE_OPERATIVO_OBBLIGATORIE: tuple[str, ...] = (
 
 
 def costruisci_servizio_sheets() -> Any:
+    # Alcuni avvisi dei client includono URI, risposte HTTP o dettagli del token.
+    # L'operatore riceve le diagnosi controllate al confine del runtime.
+    for nome in ("googleapiclient", "google.auth", "google.oauth2", "google_auth_httplib2"):
+        logging.getLogger(nome).setLevel(logging.CRITICAL + 1)
     verifica_credenziali_google_temporanee(os.environ)
     try:
         from googleapiclient.discovery import build

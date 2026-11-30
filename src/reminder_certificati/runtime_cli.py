@@ -28,6 +28,10 @@ from .admin_schema import (
     VERSIONE_SCHEMA_AMMINISTRATIVO,
     crea_schema_amministrativo,
 )
+from .diagnostics import (
+    GOOGLE_SHEETS_ERROR, REGISTRY_ERROR, REGISTRY_REVIEW, RUNTIME_ERROR,
+    diagnostica_google, pubblica, scrivi_riepilogo,
+)
 from .google_preflight_cli import run as esegui_preflight
 from .google_runtime import (
     MAPPATURA_OPERATIVO_REALE,
@@ -36,7 +40,7 @@ from .google_runtime import (
     costruisci_servizio_sheets,
     leggi_matrice_config,
 )
-from .monitoring import sanitizza_messaggio
+from .monitoring import ErroreMonitoraggio
 from .notifications_sheets import (
     ArchivioNotificheGoogleSheets,
     TrasportoNotificheGoogleApi,
@@ -171,10 +175,14 @@ def main() -> int:
             limite_invii=getattr(args, "max_sends", None),
         )
     except Exception as exc:
-        dettaglio = sanitizza_messaggio(str(exc))
-        raise SystemExit(
-            f"Errore operativo: {type(exc).__name__}: {dettaglio}"
-        ) from exc
+        fallback = RUNTIME_ERROR
+        if args.comando == "registry-check":
+            fallback = REGISTRY_ERROR
+        elif args.comando == "setup-admin" or isinstance(exc, ErroreMonitoraggio):
+            fallback = GOOGLE_SHEETS_ERROR
+        fase = "monitoraggio" if isinstance(exc, ErroreMonitoraggio) else args.comando
+        pubblica(diagnostica_google(exc, fase=fase, fallback=fallback))
+        return 2
 
 
 def _setup_admin(
@@ -305,7 +313,11 @@ def _review_registry(
         spreadsheet_id=risorse.admin_spreadsheet_id,
     )
     registro = RegistroPersistente(archivio, versione_app=_versione())
-    righe = registro.elenca()
+    try:
+        righe = registro.elenca()
+    except Exception as exc:
+        pubblica(diagnostica_google(exc, fase="lettura", fallback=REGISTRY_ERROR))
+        return 2
     conteggi = Counter(riga.stato.value for riga in righe)
     soglia = datetime.now(timezone.utc) - timedelta(hours=stale_hours)
     sending_vecchi = sum(
@@ -334,11 +346,15 @@ def _review_registry(
             "pii_in_output": False,
         }
     )
-    return (
-        2
-        if (sending_vecchi or retry_esauriti or errori_permanenti or esiti_incerti)
-        else 0
-    )
+    if sending_vecchi or retry_esauriti or errori_permanenti or esiti_incerti:
+        pubblica(REGISTRY_REVIEW)
+        scrivi_riepilogo(
+            f"SENDING da almeno {stale_hours} ore: {sending_vecchi}. Tentativi esauriti: "
+            f"{retry_esauriti}. Fallimenti permanenti: {errori_permanenti}. "
+            f"Esiti incerti: {esiti_incerti}."
+        )
+        return 2
+    return 0
 
 
 def _run(
@@ -348,20 +364,24 @@ def _run(
     ambiente: Mapping[str, str],
     limite_invii: int | None = None,
 ) -> int:
-    risorse = ConfigurazioneRisorseGoogle.da_ambiente(ambiente)
-    servizio = costruisci_servizio_sheets()
-    componenti = costruisci_componenti_google(servizio=servizio, risorse=risorse)
+    try:
+        risorse = ConfigurazioneRisorseGoogle.da_ambiente(ambiente)
+        servizio = costruisci_servizio_sheets()
+        componenti = costruisci_componenti_google(servizio=servizio, risorse=risorse)
 
-    _verifica_struttura_admin(
-        componenti.trasporto_struttura,
-        spreadsheet_id=risorse.admin_spreadsheet_id,
-    )
-    configurazione = carica_configurazione(
-        leggi_matrice_config(
-            lettore=componenti.lettore,
+        _verifica_struttura_admin(
+            componenti.trasporto_struttura,
             spreadsheet_id=risorse.admin_spreadsheet_id,
         )
-    )
+        configurazione = carica_configurazione(
+            leggi_matrice_config(
+                lettore=componenti.lettore,
+                spreadsheet_id=risorse.admin_spreadsheet_id,
+            )
+        )
+    except Exception as exc:
+        pubblica(diagnostica_google(exc, fase="apertura fogli e lettura CONFIG"))
+        return 2
     if limite_invii is not None:
         if modalita is not ModalitaEsecuzione.PRODUZIONE:
             raise ErroreCliRuntime(
@@ -377,13 +397,6 @@ def _run(
         )
 
     consenso = modalita is not ModalitaEsecuzione.DRY_RUN
-    trasporto = None
-    smtp_necessario = modalita is ModalitaEsecuzione.TEST_SMTP or (
-        modalita is ModalitaEsecuzione.PRODUZIONE and configurazione.automazione_attiva
-    )
-    if smtp_necessario:
-        trasporto = TrasportoSmtpMdaemon(ConfigurazioneSmtp.da_ambiente(ambiente))
-
     registro = RegistroPersistente(
         componenti.archivio_notifiche,
         versione_app=_versione(),
@@ -395,19 +408,20 @@ def _run(
         anomalie=componenti.anomalie,
         versione_app=_versione(),
         registro=registro,
-        trasporto_email=trasporto,
         mappatura=MAPPATURA_OPERATIVO_REALE,
     )
     esito = orchestratore.esegui(
         oggi=oggi,
         modalita=modalita,
         consenso_esterno_invio=consenso,
+        crea_trasporto=lambda: TrasportoSmtpMdaemon(ConfigurazioneSmtp.da_ambiente(ambiente)),
     )
     _stampa(
         {
             "mode": esito.modalita.value,
             "status": esito.stato,
             "status_label": _etichetta_stato_sistema(esito.stato),
+            "smtp_preflight": esito.preflight_smtp,
             "input_row_count": esito.righe_lette,
             "valid_record_count": esito.righe_valide,
             "anomaly_count": esito.anomalie,
@@ -421,11 +435,20 @@ def _run(
             "pii_in_output": False,
         }
     )
-    return {
+    riepilogo_scritto = scrivi_riepilogo(
+        f"### {_etichetta_stato_sistema(esito.stato)}\n\n"
+        f"Verifica preventiva SMTP {esito.preflight_smtp}. Candidati {esito.candidati}, "
+        f"già registrati {esito.notifiche_gia_presenti}, tentativi {esito.invii_tentati}, "
+        f"confermati {esito.invii_riusciti}, falliti {esito.invii_falliti}, "
+        f"esiti incerti {esito.esiti_incerti}."
+    )
+    codice = {
         "ATTENZIONE": 3,
         "REVISIONE_RICHIESTA": 4,
         "ERRORE": 2,
-    }.get(esito.stato, 0)
+        "OK": 0, "DISATTIVATO": 0, "DRY_RUN_OK": 0,
+    }.get(esito.stato, 2)
+    return codice if riepilogo_scritto else max(codice, 2)
 
 
 def _verifica_struttura_admin(

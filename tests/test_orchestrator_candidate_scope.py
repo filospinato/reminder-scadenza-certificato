@@ -91,3 +91,30 @@ def test_dry_run_segnala_nome_cognome_ed_email_solo_se_imminenti() -> None:
         "COGNOME_MANCANTE",
         "EMAIL_NON_VALIDA",
     }
+
+
+def test_una_anomalia_dati_gia_aperta_conserva_la_chiave():
+    from reminder_certificati.monitoring import AnomaliaRuntime, SeveritaAnomalia
+
+    anomalie = AnomalieMemoria()
+    precedente = AnomaliaRuntime.crea(
+        origine="OPERATIVO",
+        codice="EMAIL_NON_VALIDA",
+        severita=SeveritaAnomalia.WARNING,
+        riga_sorgente=2,
+        campo="email",
+        messaggio="anomalia dati nel campo email",
+        versione_app="precedente",
+    )
+    anomalie.registra(precedente)
+    orchestratore = OrchestratoreReminder(
+        sorgente=SorgenteMemoria(
+            [INTESTAZIONI, ["SYN", "Prova", "Test", "", "2026-08-01", "true"]]
+        ),
+        configurazione=configurazione(),
+        dashboard=DashboardMemoria(),
+        anomalie=anomalie,
+        versione_app="corrente",
+    )
+    assert orchestratore.esegui(oggi=date(2026, 7, 17)).anomalie == 1
+    assert anomalie.snapshot() == (precedente,)
