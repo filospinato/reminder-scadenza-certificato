@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from enum import StrEnum
 from typing import Callable, Protocol
 
 from .candidate_selection import seleziona_candidati
 from .data_sources import SorgenteDati, leggi_e_valida
-from .email_templates import ErroreTemplate, componi_email
+from .diagnostics import (
+    DATI_NON_VALIDI,
+    MESSAGGIO_NON_COMPONIBILE,
+    REGISTRY_ERROR,
+    TEST_SMTP_NON_ESEGUITO,
+    Diagnostica,
+    diagnostica_google,
+    pubblica,
+)
+from .email_templates import ErroreTemplate, MessaggioEmail, componi_email
 from .models import CandidatoNotifica
 from .monitoring import (
     AnomaliaRuntime,
@@ -18,10 +27,9 @@ from .monitoring import (
     MetricheEsecuzione,
     SeveritaAnomalia,
 )
-from .persistent_registry import ErroreRegistroPersistente
 from .runtime_config import ConfigurazioneRuntime
 from .smtp_transport import (
-    ErroreSmtpPermanente,
+    ErroreSmtp,
     ErroreSmtpRetryable,
     EsitoSmtpIncerto,
     TrasportoEmail,
@@ -39,20 +47,22 @@ class ErroreOrchestrazione(RuntimeError):
     """L'esecuzione non può proseguire senza rischi."""
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class EsitoEsecuzione:
     modalita: ModalitaEsecuzione
     stato: str
-    righe_lette: int
-    righe_valide: int
-    anomalie: int
-    candidati: int
-    notifiche_gia_presenti: int
-    messaggi_composti: int
-    invii_tentati: int
-    invii_riusciti: int
-    invii_falliti: int
-    esiti_incerti: int
+    righe_lette: int = 0
+    righe_valide: int = 0
+    anomalie: int = 0
+    candidati: int = 0
+    notifiche_gia_presenti: int = 0
+    messaggi_composti: int = 0
+    invii_tentati: int = 0
+    invii_riusciti: int = 0
+    invii_falliti: int = 0
+    esiti_incerti: int = 0
+    preflight_smtp: str = "non eseguita"
+    diagnostiche: list[Diagnostica] = field(default_factory=list)
 
 
 class RegistroNotifichePersistente(Protocol):
@@ -66,6 +76,9 @@ class RegistroNotifichePersistente(Protocol):
         ora: datetime | None = None,
     ): ...
     def segna_errore_retryable(
+        self, candidato: CandidatoNotifica, *, errore: str, ora: datetime | None = None
+    ): ...
+    def segna_servizio_non_disponibile(
         self, candidato: CandidatoNotifica, *, errore: str, ora: datetime | None = None
     ): ...
     def segna_errore_permanente(
@@ -95,26 +108,32 @@ class OrchestratoreReminder:
         modalita: ModalitaEsecuzione = ModalitaEsecuzione.DRY_RUN,
         consenso_esterno_invio: bool = False,
         ora: datetime | None = None,
+        crea_trasporto: Callable[[], TrasportoEmail] | None = None,
     ) -> EsitoEsecuzione:
         istante = _utc(ora or datetime.now(timezone.utc))
         if not self.versione_app.strip():
             raise ErroreOrchestrazione("versione_app mancante")
-
-        if (
-            modalita is ModalitaEsecuzione.PRODUZIONE
-            and not self.configurazione.automazione_attiva
-        ):
-            esito = _esito_vuoto(modalita, "DISATTIVATO")
-            self._aggiorna_dashboard(esito, istante, codice_errore="")
-            return esito
+        esito = EsitoEsecuzione(modalita, "OK")
+        if modalita is ModalitaEsecuzione.PRODUZIONE and not self.configurazione.automazione_attiva:
+            esito.stato = "DISATTIVATO"
+            return self._concludi(esito, istante)
 
         self._valida_modalita(modalita, consenso_esterno_invio)
-        if modalita is not ModalitaEsecuzione.DRY_RUN and (
-            self.registro is None or self.trasporto_email is None
-        ):
-            raise ErroreOrchestrazione(
-                "registro e trasporto email obbligatori fuori dal dry-run"
-            )
+        trasporto = self.trasporto_email
+        if modalita is not ModalitaEsecuzione.DRY_RUN:
+            try:
+                if crea_trasporto is not None:
+                    trasporto = crea_trasporto()
+                if trasporto is None or self.registro is None:
+                    raise ErroreOrchestrazione("registro e trasporto email obbligatori per l'invio")
+                if modalita is ModalitaEsecuzione.PRODUZIONE:
+                    esito.preflight_smtp = "fallita"
+                    trasporto.verifica_autenticazione()
+                    esito.preflight_smtp = "riuscita"
+            except ErroreSmtp as exc:
+                esito.stato = "ERRORE"
+                self._anomalia(esito, exc.diagnostica, istante)
+                return self._concludi(esito, istante)
 
         try:
             validazione = leggi_e_valida(
@@ -123,16 +142,9 @@ class OrchestratoreReminder:
                 politica_stato=self.politica_stato,
             )
         except Exception as exc:
-            self._registra_anomalia(
-                severita=SeveritaAnomalia.CRITICAL,
-                origine="SORGENTE",
-                codice="LETTURA_FATALE",
-                messaggio=f"lettura o schema non disponibile: {type(exc).__name__}",
-                istante=istante,
-            )
-            esito = _esito_vuoto(modalita, "ERRORE", anomalie=1)
-            self._aggiorna_dashboard(esito, istante, codice_errore="LETTURA_FATALE")
-            raise ErroreOrchestrazione("lettura della sorgente non riuscita") from exc
+            esito.stato = "ERRORE"
+            self._anomalia(esito, diagnostica_google(exc, fase="lettura Operativo"), istante)
+            return self._concludi(esito, istante)
 
         selezione = seleziona_candidati(
             validazione.arbitri,
@@ -140,252 +152,134 @@ class OrchestratoreReminder:
             giorni_preavviso=self.configurazione.giorni_preavviso,
             mappatura=self.mappatura,
         )
-        anomalie_dati = (*validazione.anomalie, *selezione.anomalie)
-        for anomalia in anomalie_dati:
-            self._registra_anomalia(
-                severita=SeveritaAnomalia.WARNING,
-                origine="OPERATIVO",
-                codice=str(anomalia.codice),
-                messaggio=f"anomalia dati nel campo {anomalia.campo}",
-                istante=istante,
-                riga_sorgente=anomalia.numero_riga,
+        esito.righe_lette = validazione.righe_totali
+        esito.righe_valide = len(validazione.arbitri)
+        esito.candidati = len(selezione.candidati)
+        for anomalia in (*validazione.anomalie, *selezione.anomalie):
+            self._anomalia(
+                esito,
+                replace(DATI_NON_VALIDI, codice=anomalia.codice.value),
+                istante,
+                riga=anomalia.numero_riga,
                 campo=anomalia.campo,
+                severita=SeveritaAnomalia.WARNING,
             )
 
-        candidati = selezione.candidati
         limite = (
             1
             if modalita is ModalitaEsecuzione.TEST_SMTP
             else self.configurazione.limite_invii_per_esecuzione
         )
-
-        gia_presenti = 0
         selezionati = 0
-        composti = 0
-        tentati = 0
-        riusciti = 0
-        falliti = 0
-        incerti = 0
-
-        for candidato_originale in candidati:
-            candidato = candidato_originale
+        for candidato in selezione.candidati:
             if modalita is ModalitaEsecuzione.TEST_SMTP:
-                override = self.configurazione.destinatario_override
-                if override is None:
-                    raise ErroreOrchestrazione(
-                        "destinatario override mancante in modalità test"
-                    )
-                candidato = _candidato_test(candidato_originale, override)
+                assert self.configurazione.destinatario_override is not None
+                candidato = _candidato_test(candidato, self.configurazione.destinatario_override)
 
             if self.registro is not None:
                 try:
                     prenotabile = self.registro.puo_prenotare(candidato.notification_id)
                 except Exception as exc:
-                    self._registra_anomalia(
-                        severita=SeveritaAnomalia.CRITICAL,
-                        origine="REGISTRO",
-                        codice="REGISTRO_NON_LEGGIBILE",
-                        messaggio=type(exc).__name__,
-                        istante=istante,
-                    )
-                    raise ErroreOrchestrazione(
-                        "verifica del registro non riuscita"
-                    ) from exc
+                    self._errore_registro(esito, exc, "lettura", istante)
+                    break
                 if not prenotabile:
-                    gia_presenti += 1
+                    esito.notifiche_gia_presenti += 1
                     continue
 
             if selezionati >= limite:
                 break
             selezionati += 1
-
             try:
                 messaggio = componi_email(candidato, self.configurazione.email)
-                composti += 1
-            except ErroreTemplate as exc:
-                falliti += 1
-                self._registra_anomalia(
-                    severita=SeveritaAnomalia.ERROR,
-                    origine="TEMPLATE",
-                    codice="MESSAGGIO_NON_COMPONIBILE",
-                    messaggio=type(exc).__name__,
-                    istante=istante,
+                esito.messaggi_composti += 1
+            except ErroreTemplate:
+                esito.invii_falliti += 1
+                self._anomalia(
+                    esito,
+                    MESSAGGIO_NON_COMPONIBILE,
+                    istante,
+                    riga=candidato.arbitro.numero_riga_sorgente,
                 )
                 continue
 
             if modalita is ModalitaEsecuzione.DRY_RUN:
                 continue
-
-            assert self.registro is not None
-            assert self.trasporto_email is not None
+            assert self.registro is not None and trasporto is not None
             try:
                 self.registro.prenota(candidato, ora=istante)
-                tentati += 1
-                esito_smtp = self.trasporto_email.invia(messaggio)
-                self.registro.segna_inviata(
-                    candidato,
-                    message_id=esito_smtp.message_id,
-                    ora=istante,
-                )
-                riusciti += 1
-            except ErroreSmtpRetryable as exc:
-                nome_errore = type(exc).__name__
-                if self._aggiorna_registro_dopo_smtp(
-                    lambda: self.registro.segna_errore_retryable(
-                        candidato,
-                        errore=nome_errore,
-                        ora=istante,
-                    ),
-                    errore_smtp=exc,
-                    istante=istante,
-                ):
-                    falliti += 1
-                    self._registra_anomalia(
-                        severita=SeveritaAnomalia.ERROR,
-                        origine="SMTP",
-                        codice="SMTP_RETRYABLE",
-                        messaggio=nome_errore,
-                        istante=istante,
-                    )
-                else:
-                    incerti += 1
-            except ErroreSmtpPermanente as exc:
-                nome_errore = type(exc).__name__
-                if self._aggiorna_registro_dopo_smtp(
-                    lambda: self.registro.segna_errore_permanente(
-                        candidato,
-                        errore=nome_errore,
-                        ora=istante,
-                    ),
-                    errore_smtp=exc,
-                    istante=istante,
-                ):
-                    falliti += 1
-                    self._registra_anomalia(
-                        severita=SeveritaAnomalia.ERROR,
-                        origine="SMTP",
-                        codice="SMTP_PERMANENTE",
-                        messaggio=nome_errore,
-                        istante=istante,
-                    )
-                else:
-                    incerti += 1
-            except EsitoSmtpIncerto as exc:
-                incerti += 1
-                nome_errore = type(exc).__name__
-                if self._aggiorna_registro_dopo_smtp(
-                    lambda: self.registro.segna_esito_incerto(
-                        candidato,
-                        errore=nome_errore,
-                        ora=istante,
-                    ),
-                    errore_smtp=exc,
-                    istante=istante,
-                ):
-                    self._registra_anomalia(
-                        severita=SeveritaAnomalia.CRITICAL,
-                        origine="SMTP",
-                        codice="SMTP_ESITO_INCERTO",
-                        messaggio="la consegna richiede revisione umana",
-                        istante=istante,
-                    )
-            except ErroreRegistroPersistente as exc:
-                incerti += 1
-                self._registra_anomalia(
-                    severita=SeveritaAnomalia.CRITICAL,
-                    origine="REGISTRO",
-                    codice="REGISTRO_INCOERENTE",
-                    messaggio=type(exc).__name__,
-                    istante=istante,
-                )
             except Exception as exc:
-                incerti += 1
-                try:
-                    self.registro.segna_esito_incerto(
-                        candidato,
-                        errore=type(exc).__name__,
-                        ora=istante,
-                    )
-                except Exception as errore_registro:
-                    self._registra_anomalia(
-                        severita=SeveritaAnomalia.CRITICAL,
-                        origine="REGISTRO",
-                        codice="REGISTRO_INCOERENTE",
-                        messaggio=(
-                            "aggiornamento dopo "
-                            f"{type(exc).__name__} non riuscito: "
-                            f"{type(errore_registro).__name__}"
-                        ),
-                        istante=istante,
-                    )
-                self._registra_anomalia(
-                    severita=SeveritaAnomalia.CRITICAL,
-                    origine="SMTP",
-                    codice="ERRORE_NON_CLASSIFICATO",
-                    messaggio=type(exc).__name__,
-                    istante=istante,
-                )
+                self._errore_registro(esito, exc, "prenotazione", istante)
+                break
+            self._invia_prenotata(esito, candidato, messaggio, trasporto, istante)
+            if esito.stato == "ERRORE":
+                break
 
-        test_non_eseguito = (
-            modalita is ModalitaEsecuzione.TEST_SMTP
-            and tentati == 0
-            and not falliti
-            and not incerti
-        )
-        if test_non_eseguito:
-            self._registra_anomalia(
-                severita=SeveritaAnomalia.WARNING,
-                origine="SMTP",
-                codice="TEST_SMTP_NON_ESEGUITO",
-                messaggio="nessun candidato prenotabile per il test SMTP",
-                istante=istante,
+        if modalita is ModalitaEsecuzione.TEST_SMTP and not selezionati and esito.stato != "ERRORE":
+            self._anomalia(
+                esito, TEST_SMTP_NON_ESEGUITO, istante, severita=SeveritaAnomalia.WARNING
             )
+        return self._concludi(esito, istante)
 
-        stato = "DRY_RUN_OK" if modalita is ModalitaEsecuzione.DRY_RUN else "OK"
-        if incerti:
-            stato = "REVISIONE_RICHIESTA"
-        elif falliti or anomalie_dati or test_non_eseguito:
-            stato = "ATTENZIONE"
-
-        esito = EsitoEsecuzione(
-            modalita=modalita,
-            stato=stato,
-            righe_lette=validazione.righe_totali,
-            righe_valide=len(validazione.arbitri),
-            anomalie=(len(anomalie_dati) + falliti + incerti + int(test_non_eseguito)),
-            candidati=len(candidati),
-            notifiche_gia_presenti=gia_presenti,
-            messaggi_composti=composti,
-            invii_tentati=tentati,
-            invii_riusciti=riusciti,
-            invii_falliti=falliti,
-            esiti_incerti=incerti,
-        )
-        self._aggiorna_dashboard(esito, istante, codice_errore="")
-        return esito
-
-    def _aggiorna_registro_dopo_smtp(
+    def _invia_prenotata(
         self,
-        azione: Callable[[], object],
-        *,
-        errore_smtp: Exception,
+        esito: EsitoEsecuzione,
+        candidato: CandidatoNotifica,
+        messaggio: MessaggioEmail,
+        trasporto: TrasportoEmail,
         istante: datetime,
-    ) -> bool:
+    ) -> None:
+        assert self.registro is not None
+        esito.invii_tentati += 1
         try:
-            azione()
-            return True
+            conferma = trasporto.invia(messaggio)
+        except ErroreSmtp as exc:
+            errore = exc
+        except Exception:
+            errore = EsitoSmtpIncerto()
+        else:
+            try:
+                self.registro.segna_inviata(candidato, message_id=conferma.message_id, ora=istante)
+                esito.invii_riusciti += 1
+            except Exception as exc:
+                # La consegna è avvenuta. Una scrittura senza conferma può essere già persistita.
+                esito.esiti_incerti += 1
+                self._errore_registro(esito, exc, "conferma invio", istante)
+            return
+
+        d = errore.diagnostica
+        servizio = d.ambito == "servizio"
+        if isinstance(errore, EsitoSmtpIncerto):
+            transizione = self.registro.segna_esito_incerto
+        elif servizio:
+            esito.stato = "ERRORE"
+            transizione = self.registro.segna_servizio_non_disponibile
+        elif isinstance(errore, ErroreSmtpRetryable):
+            transizione = self.registro.segna_errore_retryable
+        else:
+            transizione = self.registro.segna_errore_permanente
+        riga = None if servizio else candidato.arbitro.numero_riga_sorgente
+        try:
+            transizione(candidato, errore=d.riferimento, ora=istante)
         except Exception as exc:
-            self._registra_anomalia(
-                severita=SeveritaAnomalia.CRITICAL,
-                origine="REGISTRO",
-                codice="REGISTRO_INCOERENTE",
-                messaggio=(
-                    "aggiornamento dopo "
-                    f"{type(errore_smtp).__name__} non riuscito: {type(exc).__name__}"
-                ),
-                istante=istante,
-            )
-            return False
+            esito.esiti_incerti += 1
+            self._anomalia(esito, d, istante, riga=riga)
+            self._errore_registro(esito, exc, "registrazione esito", istante)
+            return
+        if isinstance(errore, EsitoSmtpIncerto):
+            esito.esiti_incerti += 1
+        else:
+            esito.invii_falliti += 1
+        self._anomalia(esito, d, istante, riga=riga)
+
+    def _errore_registro(
+        self,
+        esito: EsitoEsecuzione,
+        exc: Exception,
+        fase: str,
+        istante: datetime,
+    ) -> None:
+        esito.stato = "ERRORE"
+        self._anomalia(esito, diagnostica_google(exc, fase=fase, fallback=REGISTRY_ERROR), istante)
 
     def _valida_modalita(
         self,
@@ -402,44 +296,52 @@ class OrchestratoreReminder:
             if self.configurazione.destinatario_override is None:
                 raise ErroreOrchestrazione("DESTINATARIO_OVERRIDE mancante")
             return
-        if not self.configurazione.invio_reale_consentito(
-            consenso_esterno=consenso_esterno
-        ):
-            raise ErroreOrchestrazione(
-                "INVIO_AUTOMATICO_ATTIVO deve essere true per la produzione"
-            )
+        if not self.configurazione.invio_reale_consentito(consenso_esterno=consenso_esterno):
+            raise ErroreOrchestrazione("INVIO_AUTOMATICO_ATTIVO deve essere true per la produzione")
 
-    def _registra_anomalia(
+    def _anomalia(
         self,
-        *,
-        severita: SeveritaAnomalia,
-        origine: str,
-        codice: str,
-        messaggio: str,
+        esito: EsitoEsecuzione,
+        d: Diagnostica,
         istante: datetime,
-        riga_sorgente: int | None = None,
+        *,
+        riga: int | None = None,
         campo: str | None = None,
+        severita: SeveritaAnomalia | None = None,
     ) -> None:
+        # Pubblicare prima della scrittura: Actions resta consultabile anche se Sheets fallisce.
+        if d not in esito.diagnostiche:
+            pubblica(d)
+            esito.diagnostiche.append(d)
+        esito.anomalie += 1
+        critica = d.ambito == "servizio" or d.natura == "incerto"
         self.anomalie.registra(
             AnomaliaRuntime.crea(
-                severita=severita,
-                origine=origine,
-                codice=codice,
-                messaggio=messaggio,
+                severita=severita
+                or (SeveritaAnomalia.CRITICAL if critica else SeveritaAnomalia.ERROR),
+                origine=d.componente,
+                codice=d.codice,
+                messaggio=f"{d.riferimento}. {d.azione}",
                 versione_app=self.versione_app,
-                riga_sorgente=riga_sorgente,
+                riga_sorgente=riga,
                 campo=campo,
                 rilevata_il=istante,
             )
         )
 
-    def _aggiorna_dashboard(
-        self,
-        esito: EsitoEsecuzione,
-        istante: datetime,
-        *,
-        codice_errore: str,
-    ) -> None:
+    def _concludi(self, esito: EsitoEsecuzione, istante: datetime) -> EsitoEsecuzione:
+        if esito.esiti_incerti:
+            esito.stato = "REVISIONE_RICHIESTA"
+        elif esito.stato == "OK":
+            if esito.anomalie:
+                esito.stato = "ATTENZIONE"
+            elif esito.modalita is ModalitaEsecuzione.DRY_RUN:
+                esito.stato = "DRY_RUN_OK"
+        principale = max(
+            esito.diagnostiche,
+            key=lambda d: (d.ambito == "servizio", d.natura == "incerto"),
+            default=None,
+        )
         self.dashboard.aggiorna(
             MetricheEsecuzione(
                 stato_sistema=esito.stato,
@@ -456,31 +358,12 @@ class OrchestratoreReminder:
                 anomalie=esito.anomalie,
                 automazione_attiva=self.configurazione.automazione_attiva,
                 versione_app=self.versione_app,
-                codice_errore=codice_errore,
+                codice_errore=principale.codice if principale else "",
+                dettaglio_errore=principale.riferimento if principale else "",
             )
         )
 
-
-def _esito_vuoto(
-    modalita: ModalitaEsecuzione,
-    stato: str,
-    *,
-    anomalie: int = 0,
-) -> EsitoEsecuzione:
-    return EsitoEsecuzione(
-        modalita=modalita,
-        stato=stato,
-        righe_lette=0,
-        righe_valide=0,
-        anomalie=anomalie,
-        candidati=0,
-        notifiche_gia_presenti=0,
-        messaggi_composti=0,
-        invii_tentati=0,
-        invii_riusciti=0,
-        invii_falliti=0,
-        esiti_incerti=0,
-    )
+        return esito
 
 
 def _candidato_test(

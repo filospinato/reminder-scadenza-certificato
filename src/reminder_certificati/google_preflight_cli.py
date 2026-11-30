@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from typing import Mapping
 
 from .google_preflight import (
@@ -12,7 +13,7 @@ from .google_preflight import (
     TrasportoPreflightGoogleApi,
 )
 from .google_runtime import ConfigurazioneRisorseGoogle, costruisci_servizio_sheets
-from .monitoring import sanitizza_messaggio
+from .diagnostics import GOOGLE_SHEETS_ERROR, diagnostica_google, pubblica
 
 
 def _stampa(payload: dict[str, object]) -> None:
@@ -23,9 +24,7 @@ def run(ambiente: Mapping[str, str]) -> int:
     try:
         risorse = ConfigurazioneRisorseGoogle.da_ambiente(ambiente)
         servizio = costruisci_servizio_sheets()
-        esito = PreflightGoogle(TrasportoPreflightGoogleApi(servizio)).esegui(
-            risorse=risorse
-        )
+        esito = PreflightGoogle(TrasportoPreflightGoogleApi(servizio)).esegui(risorse=risorse)
         _stampa(
             {
                 "operation": "google-preflight",
@@ -42,37 +41,34 @@ def run(ambiente: Mapping[str, str]) -> int:
             }
         )
         return 0
-    except ErrorePreflightGoogle as exc:
-        diagnostica = exc.diagnostica
-        _stampa(
-            {
-                "operation": "google-preflight",
-                "success": False,
-                "error_code": diagnostica.codice.value,
-                "message": diagnostica.messaggio,
-                "runbook_action": diagnostica.azione_runbook,
-                "operativo_data_rows_read": 0,
-                "writes_performed": 0,
-                "smtp_checked": False,
-                "pii_in_output": False,
-            }
-        )
-        return 2
     except Exception as exc:
-        _stampa(
-            {
-                "operation": "google-preflight",
-                "success": False,
-                "error_code": "PREFLIGHT_UNEXPECTED_ERROR",
-                "message": "Il preflight non è stato completato.",
-                "runbook_action": "Verificare configurazione WIF e log sanitizzati, quindi ripetere il preflight.",
-                "detail": sanitizza_messaggio(type(exc).__name__),
-                "operativo_data_rows_read": 0,
-                "writes_performed": 0,
-                "smtp_checked": False,
-                "pii_in_output": False,
-            }
-        )
+        if isinstance(exc, ErrorePreflightGoogle):
+            dettaglio = exc.diagnostica
+            base = replace(
+                GOOGLE_SHEETS_ERROR,
+                codice=dettaglio.codice.value,
+                titolo=dettaglio.messaggio,
+                azione=dettaglio.azione_runbook,
+            )
+        else:
+            base = replace(GOOGLE_SHEETS_ERROR, codice="PREFLIGHT_UNEXPECTED_ERROR")
+        d = diagnostica_google(exc, fase="preflight Google", fallback=base)
+        pubblica(d)
+        payload = {
+            "operation": "google-preflight",
+            "success": False,
+            "error_code": d.codice,
+            "message": d.titolo,
+            "runbook_action": d.azione,
+            "operativo_data_rows_read": 0,
+            "writes_performed": 0,
+            "smtp_checked": False,
+            "pii_in_output": False,
+        }
+        if not isinstance(exc, ErrorePreflightGoogle):
+            tipi_pubblici = (RuntimeError, ValueError, TypeError, TimeoutError, OSError)
+            payload["detail"] = type(exc).__name__ if type(exc) in tipi_pubblici else d.codice
+        _stampa(payload)
         return 2
 
 

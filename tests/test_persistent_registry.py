@@ -154,9 +154,7 @@ def test_non_conclude_una_notifica_non_registrata_o_gia_conclusa() -> None:
 def test_blocca_certificato_diverso_per_la_stessa_chiave() -> None:
     registro, _ = _registro()
     registro.prenota(_candidato(), ora=ORA)
-    registro.segna_errore_retryable(
-        _candidato(), errore="timeout", ora=ORA + timedelta(seconds=1)
-    )
+    registro.segna_errore_retryable(_candidato(), errore="timeout", ora=ORA + timedelta(seconds=1))
     with pytest.raises(ErroreRegistroPersistente, match="certificato"):
         registro.prenota(
             _candidato(scadenza=date(2026, 9, 1)),
@@ -174,3 +172,22 @@ def test_rifiuta_istanti_regressivi() -> None:
             errore="timeout",
             ora=ORA - timedelta(seconds=1),
         )
+
+
+def test_rifiuto_del_servizio_all_ultimo_tentativo_conserva_solo_il_budget_residuo():
+    registro, _ = _registro()
+    candidato = _candidato()
+    for _ in range(2):
+        registro.prenota(candidato, ora=ORA)
+        registro.segna_errore_retryable(candidato, errore="SMTP_RECIPIENT_REFUSED", ora=ORA)
+    for _ in range(2):
+        assert registro.prenota(candidato, ora=ORA).tentativi == 3
+        rilasciata = registro.segna_servizio_non_disponibile(
+            candidato, errore="SMTP_AUTH_FAILED", ora=ORA
+        )
+        assert not registro.tentativi_esauriti(rilasciata)
+        assert registro.puo_prenotare(ID)
+    assert registro.prenota(candidato, ora=ORA).tentativi == 3
+    ultima = registro.segna_errore_retryable(candidato, errore="SMTP_RECIPIENT_REFUSED", ora=ORA)
+    assert registro.tentativi_esauriti(ultima)
+    assert not registro.puo_prenotare(ID)

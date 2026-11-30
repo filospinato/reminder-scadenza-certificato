@@ -98,3 +98,13 @@ def test_tutte_le_actions_sono_fissate_a_sha_immutabili() -> None:
         riferimenti = re.findall(r"uses:\s*[^@\s]+@([^\s#]+)", workflow)
         assert riferimenti, percorso
         assert all(re.fullmatch(r"[0-9a-f]{40}", ref) for ref in riferimenti), percorso
+
+
+def test_wif_fallita_pubblica_la_diagnostica_prima_del_runtime() -> None:
+    for nome in ("production", "manual-preproduction", "manual-maintenance"):
+        testo = _leggi(f".github/workflows/{nome}.yml")
+        auth = testo.index("id: auth")
+        diagnosi = testo.index("if: failure() && steps.auth.outcome == 'failure'")
+        runtime = testo.index("- name: Set up Python")
+        assert auth < diagnosi < runtime
+        assert "pubblica(GOOGLE_AUTH_FAILED)" in testo[diagnosi:runtime]

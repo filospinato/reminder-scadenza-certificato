@@ -55,6 +55,20 @@ def test_run_richiede_entrambi_gli_id() -> None:
     with pytest.raises(ErroreGoogleRuntime, match="OPERATIVO"):
         ConfigurazioneRisorseGoogle.da_ambiente({})
     with pytest.raises(ErroreGoogleRuntime, match="ADMIN"):
-        ConfigurazioneRisorseGoogle.da_ambiente(
-            {"OPERATIVO_SPREADSHEET_ID": "source-id"}
-        )
+        ConfigurazioneRisorseGoogle.da_ambiente({"OPERATIVO_SPREADSHEET_ID": "source-id"})
+
+
+def test_avvisi_google_con_risposte_http_restano_fuori_dai_log(monkeypatch, caplog):
+    import logging
+    from googleapiclient import discovery
+    from reminder_certificati import google_runtime
+
+    def costruisci(*args, **kwargs):
+        logging.getLogger("googleapiclient.http").warning("corpo-riservato")
+        logging.getLogger("google.auth.external_account").error("token-riservato")
+        return object()
+
+    monkeypatch.setattr(google_runtime, "verifica_credenziali_google_temporanee", lambda env: None)
+    monkeypatch.setattr(discovery, "build", costruisci)
+    assert google_runtime.costruisci_servizio_sheets() is not None
+    assert "riservato" not in caplog.text

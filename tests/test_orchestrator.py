@@ -3,6 +3,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from reminder_certificati.admin_store import ArchivioNotificheMemoria
 from reminder_certificati.data_sources import SorgenteMemoria
+from reminder_certificati.diagnostics import SMTP_RECIPIENT_REFUSED
 from reminder_certificati.email_templates import ConfigurazioneEmail
 from reminder_certificati.models import Arbitro, CandidatoNotifica
 from reminder_certificati.monitoring import AnomalieMemoria, DashboardMemoria
@@ -354,14 +355,14 @@ def test_fallimento_del_fallback_sul_registro_viene_segnalato() -> None:
     assert esito.stato == "REVISIONE_RICHIESTA"
     assert esito.esiti_incerti == 1
     assert {item.codice for item in anomalie.snapshot()} == {
-        "ERRORE_NON_CLASSIFICATO",
-        "REGISTRO_INCOERENTE",
+        "SMTP_OUTCOME_UNCERTAIN",
+        "REGISTRY_ERROR",
     }
 
 
 def test_errore_smtp_permanente_diventa_failed_permanent() -> None:
     archivio = ArchivioNotificheMemoria()
-    smtp = TrasportoEmailMemoria(errore=ErroreSmtpPermanente("rifiutata"))
+    smtp = TrasportoEmailMemoria(errore=ErroreSmtpPermanente(diagnosi=SMTP_RECIPIENT_REFUSED, fase="RCPT TO", smtp=550))
     orchestratore = OrchestratoreReminder(
         sorgente=_sorgente(),
         configurazione=_config(),
@@ -447,7 +448,7 @@ def test_errore_nel_registro_dopo_smtp_retryable_richiede_revisione() -> None:
         anomalie=anomalie,
         versione_app=VERSIONE,
         registro=RegistroConErrore(),
-        trasporto_email=TrasportoEmailMemoria(errore=ErroreSmtpRetryable("temporaneo")),
+        trasporto_email=TrasportoEmailMemoria(errore=ErroreSmtpRetryable(diagnosi=SMTP_RECIPIENT_REFUSED, fase="RCPT TO", smtp=450)),
     )
 
     esito = orchestratore.esegui(
@@ -459,4 +460,6 @@ def test_errore_nel_registro_dopo_smtp_retryable_richiede_revisione() -> None:
     assert esito.stato == "REVISIONE_RICHIESTA"
     assert esito.invii_falliti == 0
     assert esito.esiti_incerti == 1
-    assert {item.codice for item in anomalie.snapshot()} == {"REGISTRO_INCOERENTE"}
+    assert {item.codice for item in anomalie.snapshot()} == {
+        "SMTP_RECIPIENT_REFUSED", "REGISTRY_ERROR",
+    }

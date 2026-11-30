@@ -4,6 +4,12 @@ Questo documento registra soltanto i delta funzionali delle release. Evidenze di
 
 ## [Unreleased]
 
+### Diagnostica operativa
+
+- La produzione attiva verifica l’autenticazione SMTP prima delle prenotazioni, anche quando non ci sono nuove notifiche. Un guasto di servizio ferma il batch e preserva i tentativi disponibili.
+- Log, annotazioni Actions e riepilogo del run indicano componente, ambito, causa, fase, eventuale codice SMTP e intervento. La scadenza della password richiede un’indicazione esplicita del server.
+- DASHBOARD, ANOMALIE e NOTIFICHE riportano le diagnosi nelle colonne esistenti. Le prenotazioni interrotte per mancata consegna certa a causa del servizio possono riutilizzare il tentativo. Gli esiti incerti richiedono revisione manuale.
+
 ### Esecuzione quotidiana
 
 - Pianificazione giornaliera alle 09:15 nel fuso Europe/Rome, con avvio manuale
