@@ -626,3 +626,31 @@ def test_entry_point_propaga_l_errore_google_senza_credenziali(tmp_path):
     assert "::error title=Google" in completato.stdout
     assert "GOOGLE_AUTH_FAILED" in riepilogo.read_text()
     assert "source-sintetico" not in completato.stdout + completato.stderr
+
+
+def test_actions_conserva_tutte_le_cause_anche_se_entrambe_le_scritture_falliscono(
+    monkeypatch,
+    tmp_path,
+    capsys,
+):
+    from reminder_certificati.monitoring import ErroreMonitoraggio
+
+    componenti, server, riepilogo = _produzione_simulata(monkeypatch, tmp_path)
+    server.send_message.side_effect = smtplib.SMTPServerDisconnected("dettaglio-riservato")
+
+    def registro_indisponibile(self, **kwargs):
+        raise OSError("dettaglio-riservato")
+
+    def anomalie_indisponibili(self, anomalia):
+        raise ErroreMonitoraggio("dettaglio-riservato")
+
+    monkeypatch.setattr(TrasportoNotificheMemoria, "aggiorna_riga", registro_indisponibile)
+    monkeypatch.setattr(AnomalieMemoria, "registra", anomalie_indisponibili)
+    assert runtime_cli.main() != 0
+    for output in (capsys.readouterr().out, riepilogo.read_text()):
+        for codice in ("SMTP_OUTCOME_UNCERTAIN", "REGISTRY_ERROR", "GOOGLE_SHEETS_ERROR"):
+            assert output.count(codice) == 1
+        assert "dettaglio-riservato" not in output
+    (riga,) = componenti.archivio_notifiche.ricarica()
+    assert riga.stato is StatoNotifica.SENDING
+    server.send_message.assert_called_once()

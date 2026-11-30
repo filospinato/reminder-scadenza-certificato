@@ -64,6 +64,11 @@ class EsitoEsecuzione:
     preflight_smtp: str = "non eseguita"
     diagnostiche: list[Diagnostica] = field(default_factory=list)
 
+    def segnala(self, diagnostica: Diagnostica) -> None:
+        if diagnostica not in self.diagnostiche:
+            pubblica(diagnostica)
+            self.diagnostiche.append(diagnostica)
+
 
 class RegistroNotifichePersistente(Protocol):
     def puo_prenotare(self, notification_id: str) -> bool: ...
@@ -262,8 +267,10 @@ class OrchestratoreReminder:
             transizione(candidato, errore=d.riferimento, ora=istante)
         except Exception as exc:
             esito.esiti_incerti += 1
-            self._anomalia(esito, d, istante, riga=riga)
+            # Rendere visibili entrambe le cause prima di una nuova scrittura su Sheets.
+            esito.segnala(d)
             self._errore_registro(esito, exc, "registrazione esito", istante)
+            self._anomalia(esito, d, istante, riga=riga)
             return
         if isinstance(errore, EsitoSmtpIncerto):
             esito.esiti_incerti += 1
@@ -310,18 +317,18 @@ class OrchestratoreReminder:
         severita: SeveritaAnomalia | None = None,
     ) -> None:
         # Pubblicare prima della scrittura: Actions resta consultabile anche se Sheets fallisce.
-        if d not in esito.diagnostiche:
-            pubblica(d)
-            esito.diagnostiche.append(d)
+        esito.segnala(d)
         esito.anomalie += 1
         critica = d.ambito == "servizio" or d.natura == "incerto"
+        # Il testo delle anomalie di campo fa parte della chiave delle righe già aperte.
+        messaggio = f"anomalia dati nel campo {campo}" if campo else f"{d.riferimento}. {d.azione}"
         self.anomalie.registra(
             AnomaliaRuntime.crea(
                 severita=severita
                 or (SeveritaAnomalia.CRITICAL if critica else SeveritaAnomalia.ERROR),
                 origine=d.componente,
                 codice=d.codice,
-                messaggio=f"{d.riferimento}. {d.azione}",
+                messaggio=messaggio,
                 versione_app=self.versione_app,
                 riga_sorgente=riga,
                 campo=campo,

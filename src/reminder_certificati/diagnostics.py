@@ -116,10 +116,11 @@ REGISTRY_REVIEW = Diagnostica(
     "Registro",
     "Notifiche da verificare",
     "Controllare gli stati segnalati in NOTIFICHE e confrontare gli esiti incerti con il log SMTP.",
+    "notifiche registrate",
 )
 DATI_NON_VALIDI = Diagnostica(
     "DATI_NON_VALIDI",
-    "Operativo",
+    "OPERATIVO",
     "Dati del candidato non validi",
     "Correggere il campo della riga indicata in ANOMALIE.",
     "singola notifica",
