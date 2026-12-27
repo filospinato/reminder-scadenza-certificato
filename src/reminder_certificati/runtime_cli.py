@@ -24,6 +24,7 @@ from .admin_migration import (
     prepara_piano,
 )
 from .admin_schema import (
+    DefinizioneTab,
     NOMI_TAB_AMMINISTRATIVE,
     VERSIONE_SCHEMA_AMMINISTRATIVO,
     crea_schema_amministrativo,
@@ -364,23 +365,28 @@ def _run(
     ambiente: Mapping[str, str],
     limite_invii: int | None = None,
 ) -> int:
+    fase = "configurazione degli ID dei fogli"
     try:
         risorse = ConfigurazioneRisorseGoogle.da_ambiente(ambiente)
+        fase = "inizializzazione del client Google Sheets"
         servizio = costruisci_servizio_sheets()
         componenti = costruisci_componenti_google(servizio=servizio, risorse=risorse)
 
-        _verifica_struttura_admin(
-            componenti.trasporto_struttura,
-            spreadsheet_id=risorse.admin_spreadsheet_id,
-        )
-        configurazione = carica_configurazione(
-            leggi_matrice_config(
-                lettore=componenti.lettore,
-                spreadsheet_id=risorse.admin_spreadsheet_id,
+        admin = risorse.admin_spreadsheet_id
+        fase = "elenco schede amministrative"
+        _verifica_tab_admin(componenti.trasporto_struttura, spreadsheet_id=admin)
+        for tab in crea_schema_amministrativo().tab:
+            # Solo nomi canonici definiti dal programma possono finire nei log.
+            fase = f"intestazioni amministrative {tab.nome}"
+            _verifica_intestazioni_admin(
+                componenti.trasporto_struttura, spreadsheet_id=admin, tab=tab
             )
-        )
+        fase = "lettura CONFIG"
+        matrice = leggi_matrice_config(lettore=componenti.lettore, spreadsheet_id=admin)
+        fase = "validazione CONFIG"
+        configurazione = carica_configurazione(matrice)
     except Exception as exc:
-        pubblica(diagnostica_google(exc, fase="apertura fogli e lettura CONFIG"))
+        pubblica(diagnostica_google(exc, fase=fase))
         return 2
     if limite_invii is not None:
         if modalita is not ModalitaEsecuzione.PRODUZIONE:
@@ -451,7 +457,7 @@ def _run(
     return codice if riepilogo_scritto else max(codice, 2)
 
 
-def _verifica_struttura_admin(
+def _verifica_tab_admin(
     trasporto: TrasportoStrutturaSheets,
     *,
     spreadsheet_id: str,
@@ -468,17 +474,20 @@ def _verifica_struttura_admin(
     ):
         raise ErroreCliRuntime("tab amministrative mancanti o non conformi")
 
-    for definizione in crea_schema_amministrativo().tab:
-        escaped = definizione.nome.replace("'", "''")
-        matrice = trasporto.leggi_valori(
-            spreadsheet_id=identificativo,
-            intervallo_a1=f"'{escaped}'!A1:ZZ1",
-        )
-        intestazioni = _prima_riga_normalizzata(matrice)
-        if intestazioni != definizione.intestazioni:
-            raise ErroreCliRuntime(
-                f"{definizione.nome}: intestazioni diverse dallo schema canonico"
-            )
+
+def _verifica_intestazioni_admin(
+    trasporto: TrasportoStrutturaSheets,
+    *,
+    spreadsheet_id: str,
+    tab: DefinizioneTab,
+) -> None:
+    escaped = tab.nome.replace("'", "''")
+    matrice = trasporto.leggi_valori(
+        spreadsheet_id=spreadsheet_id,
+        intervallo_a1=f"'{escaped}'!A1:ZZ1",
+    )
+    if _prima_riga_normalizzata(matrice) != tab.intestazioni:
+        raise ErroreCliRuntime(f"{tab.nome}: intestazioni diverse dallo schema canonico")
 
 
 def _prima_riga_normalizzata(

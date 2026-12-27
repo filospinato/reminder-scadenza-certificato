@@ -65,7 +65,12 @@ Con gli invii attivi la produzione apre una sessione di sola verifica, negozia l
 | `SMTP_PASSWORD_EXPIRED` | Il server ha chiesto esplicitamente il cambio della password o ne ha segnalato la scadenza. Cambiarla sulla casella e aggiornare il secret. |
 | `SMTP_RECIPIENT_REFUSED` durante RCPT TO | Controllare la riga indicata in ANOMALIE. Un 550 blocca i retry per quella notifica. Le altre proseguono. |
 | `SMTP_OUTCOME_UNCERTAIN` durante la consegna | Confrontare NOTIFICHE con i log SMTP. Il messaggio potrebbe essere già stato accettato. |
-| `GOOGLE_AUTH_FAILED`, `GOOGLE_SHEETS_ERROR`, `REGISTRY_ERROR` | Verificare rispettivamente l’identità WIF/OIDC, accesso e struttura dei fogli, oppure la lettura o la transizione del registro indicata nel riepilogo. |
+| `GOOGLE_AUTH_FAILED` | Verificare il provider WIF/OIDC, il service account e le credenziali temporanee `external_account` create dal workflow. Controllare le variabili GCP nell’Environment indicato dal contratto. |
+| `GOOGLE_SHEETS_ERROR` temporaneo | Per HTTP 429 controllare frequenza e quote. Per HTTP 408 o 5xx verificare la disponibilità del servizio. Seguire la procedura di collaudo senza invio in `AGENTS.md`. |
+| `GOOGLE_SHEETS_ERROR` | Per HTTP 403 o 404 controllare ID e condivisione del foglio indicato. Per errori di struttura o validazione controllare la scheda indicata con `setup-preview` e `check`. |
+| `REGISTRY_ERROR` | Verificare la lettura o la transizione del registro indicata nel riepilogo. |
+
+All’avvio, il programma distingue l’elenco delle schede amministrative, le intestazioni di ciascuna scheda e la lettura e validazione di CONFIG. Un errore in queste fasi interrompe la produzione prima di SMTP, della lettura di Operativo e di qualsiasi prenotazione. Il riepilogo riporta il codice HTTP quando disponibile. I tentativi automatici di lettura riguardano la singola richiesta fallita. Evitare di rilanciare la produzione per fare diagnosi.
 
 Nel foglio amministrativo **DASHBOARD → codice_errore** riporta la diagnosi principale, con priorità ai guasti di servizio. **ANOMALIE** indica la fase e l’intervento, con il numero di riga solo per una notifica interessata. **NOTIFICHE → errore** descrive l’esito della singola prenotazione. Se un guasto generale interrompe il batch dopo la prenotazione e la mancata consegna è certa, `PRENOTAZIONE_RILASCIATA` in una riga `FAILED_RETRYABLE` consente di riutilizzare lo stesso numero di tentativo. I candidati successivi sono rivalutati alla prossima esecuzione. Un’interruzione con accettazione possibile resta invece soggetta a revisione manuale. Se Google è irraggiungibile, consultare la diagnosi in Actions.
 

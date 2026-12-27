@@ -18,6 +18,7 @@ from .admin_schema import (
     crea_schema_amministrativo,
 )
 from .admin_store import COLONNE_NOTIFICHE
+from .google_reads import esegui_lettura_google
 from .rules import TIPO_NOTIFICA_SCADENZA
 from .runtime_config import carica_configurazione
 
@@ -375,7 +376,7 @@ class TrasportoMigrazioneGoogleApi:
     def leggi_valori(
         self, *, spreadsheet_id: str, intervallo_a1: str
     ) -> Sequence[Sequence[Any]]:
-        risposta = (
+        risposta = esegui_lettura_google(
             self.servizio.spreadsheets()
             .values()
             .get(
@@ -383,7 +384,6 @@ class TrasportoMigrazioneGoogleApi:
                 range=intervallo_a1,
                 majorDimension="ROWS",
             )
-            .execute()
         )
         if not isinstance(risposta, Mapping):
             raise ErroreMigrazioneAmministrativa("risposta Google non valida")

@@ -7,6 +7,7 @@ from enum import StrEnum
 from typing import Any, Mapping, Protocol, Sequence
 
 from .admin_schema import NOMI_TAB_AMMINISTRATIVE, crea_schema_amministrativo
+from .google_reads import esegui_lettura_google
 from .google_runtime import (
     COLONNE_OPERATIVO_OBBLIGATORIE,
     ConfigurazioneRisorseGoogle,
@@ -142,6 +143,15 @@ class PreflightGoogle:
                 spreadsheet_id=risorse.admin_spreadsheet_id,
                 intervallo_a1="'CONFIG'!A:C",
             )
+        except Exception as exc:
+            raise ErrorePreflightGoogle(
+                DiagnosticaPreflight(
+                    CodiceErrorePreflight.ADMIN_NON_RAGGIUNGIBILE,
+                    "Lettura della scheda CONFIG non riuscita.",
+                    "Verificare accesso al foglio amministrativo e disponibilità di Google Sheets.",
+                )
+            ) from exc
+        try:
             carica_configurazione(config)
         except Exception as exc:
             raise ErrorePreflightGoogle(
@@ -204,14 +214,13 @@ class TrasportoPreflightGoogleApi:
     servizio: Any
 
     def elenca_tab(self, *, spreadsheet_id: str) -> Sequence[str]:
-        risposta = (
+        risposta = esegui_lettura_google(
             self.servizio.spreadsheets()
             .get(
                 spreadsheetId=spreadsheet_id,
                 includeGridData=False,
                 fields="sheets.properties.title",
             )
-            .execute()
         )
         fogli = risposta.get("sheets", []) if isinstance(risposta, Mapping) else []
         return tuple(
@@ -228,7 +237,7 @@ class TrasportoPreflightGoogleApi:
         riga: int,
     ) -> Sequence[Any]:
         escaped = nome_tab.replace("'", "''")
-        risposta = (
+        risposta = esegui_lettura_google(
             self.servizio.spreadsheets()
             .values()
             .get(
@@ -236,7 +245,6 @@ class TrasportoPreflightGoogleApi:
                 range=f"'{escaped}'!A{riga}:ZZ{riga}",
                 majorDimension="ROWS",
             )
-            .execute()
         )
         valori = risposta.get("values", []) if isinstance(risposta, Mapping) else []
         if not valori:
@@ -250,7 +258,7 @@ class TrasportoPreflightGoogleApi:
         spreadsheet_id: str,
         intervallo_a1: str,
     ) -> Sequence[Sequence[Any]]:
-        risposta = (
+        risposta = esegui_lettura_google(
             self.servizio.spreadsheets()
             .values()
             .get(
@@ -258,7 +266,6 @@ class TrasportoPreflightGoogleApi:
                 range=intervallo_a1,
                 majorDimension="ROWS",
             )
-            .execute()
         )
         valori = risposta.get("values", []) if isinstance(risposta, Mapping) else []
         if not isinstance(valori, Sequence) or isinstance(valori, (str, bytes)):

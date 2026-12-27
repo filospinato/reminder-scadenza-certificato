@@ -5,14 +5,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from .google_reads import esegui_lettura_google
 from .validation import (
     EsitoValidazione,
     MappaturaColonne,
     PoliticaStato,
     valida_righe,
 )
-
-_NUM_RETRIES_LETTURE_GOOGLE = 5
 
 
 class ErroreSorgenteDati(RuntimeError):
@@ -272,7 +271,7 @@ class LettoreGoogleApi:
         intervallo_a1: str,
     ) -> Sequence[Sequence[Any]]:
         try:
-            risposta = (
+            risposta = esegui_lettura_google(
                 self.servizio.spreadsheets()
                 .values()
                 .get(
@@ -280,7 +279,6 @@ class LettoreGoogleApi:
                     range=intervallo_a1,
                     majorDimension="ROWS",
                 )
-                .execute(num_retries=_NUM_RETRIES_LETTURE_GOOGLE)
             )
         except Exception as exc:
             raise ErroreSorgenteDati(
@@ -295,7 +293,7 @@ class LettoreGoogleApi:
         intervalli_a1: Sequence[str],
     ) -> Sequence[Sequence[Sequence[Any]]]:
         try:
-            risposta = (
+            risposta = esegui_lettura_google(
                 self.servizio.spreadsheets()
                 .values()
                 .batchGet(
@@ -303,7 +301,6 @@ class LettoreGoogleApi:
                     ranges=list(intervalli_a1),
                     majorDimension="ROWS",
                 )
-                .execute(num_retries=_NUM_RETRIES_LETTURE_GOOGLE)
             )
         except Exception as exc:
             raise ErroreSorgenteDati(

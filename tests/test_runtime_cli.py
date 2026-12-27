@@ -7,6 +7,8 @@ from unittest.mock import Mock
 import pytest
 
 from reminder_certificati import runtime_cli
+from reminder_certificati.admin_initializer import TrasportoStrutturaMemoria
+from reminder_certificati.admin_schema import crea_schema_amministrativo
 from reminder_certificati.admin_store import COLONNE_NOTIFICHE
 from reminder_certificati.data_sources import SorgenteMemoria
 from reminder_certificati.email_templates import ConfigurazioneEmail
@@ -102,8 +104,12 @@ def _righe_sintetiche(numero):
 
 def _predisponi_run_fake(monkeypatch, *, attiva, righe=()):
     risorse = SimpleNamespace(admin_spreadsheet_id="admin")
+    schema = crea_schema_amministrativo()
     componenti = SimpleNamespace(
-        trasporto_struttura=object(),
+        trasporto_struttura=TrasportoStrutturaMemoria(
+            spreadsheet={"admin": {tab.nome: [list(tab.intestazioni)] for tab in schema.tab}},
+            ordine_tab={"admin": [tab.nome for tab in schema.tab]},
+        ),
         lettore=object(),
         archivio_notifiche=ArchivioNotificheGoogleSheets(
             TrasportoNotificheMemoria([list(COLONNE_NOTIFICHE)]),
@@ -126,7 +132,6 @@ def _predisponi_run_fake(monkeypatch, *, attiva, righe=()):
     )
     monkeypatch.setattr(runtime_cli, "costruisci_servizio_sheets", lambda: object())
     monkeypatch.setattr(runtime_cli, "costruisci_componenti_google", lambda **kwargs: componenti)
-    monkeypatch.setattr(runtime_cli, "_verifica_struttura_admin", lambda *args, **kwargs: None)
     monkeypatch.setattr(runtime_cli, "leggi_matrice_config", lambda **kwargs: [[]])
     monkeypatch.setattr(runtime_cli, "carica_configurazione", lambda matrice: config)
     return componenti
@@ -553,6 +558,30 @@ def test_errore_google_prima_di_smtp_evidente_anche_senza_fogli(
     assert codice in output
     assert "servizio" in output
     assert "riservat" not in output
+
+
+def test_diagnosi_autenticazione_indica_solo_il_percorso_wif_oidc(monkeypatch, tmp_path, capsys):
+    from googleapiclient.errors import HttpError
+    from httplib2 import Response
+
+    componenti, server, riepilogo = _produzione_simulata(monkeypatch, tmp_path)
+    errore = HttpError(Response({"status": "401"}), b"dato-riservato")
+    monkeypatch.setattr(runtime_cli, "leggi_matrice_config", Mock(side_effect=errore))
+
+    assert runtime_cli.main() == 2
+    assert server.mock_calls == []
+    assert componenti.archivio_notifiche.ricarica() == ()
+    for testo in (capsys.readouterr().out, riepilogo.read_text()):
+        for atteso in (
+            "GOOGLE_AUTH_FAILED", "HTTP 401", "WIF/OIDC", "external_account", "preproduction",
+            "GCP_PROJECT_ID", "GCP_WORKLOAD_IDENTITY_PROVIDER", "GCP_SERVICE_ACCOUNT",
+            "id-token: write", "roles/iam.workloadIdentityUser",
+        ):
+            assert atteso in testo
+        for vietato in (
+            "token.json", "auth_setup.py", "google_token_json", "scadut", "dato-riservato",
+        ):
+            assert vietato not in testo.lower()
 
 
 def test_guasto_monitoraggio_non_nasconde_il_rifiuto_smtp(monkeypatch, tmp_path, capsys):

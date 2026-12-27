@@ -20,12 +20,15 @@ class Diagnostica:
     natura: str = ""
     fase: str = ""
     smtp: int | None = None
+    http: int | None = None
 
     @property
     def riferimento(self) -> str:
         parti = [self.codice, self.ambito, self.natura, self.fase]
         if self.smtp is not None:
             parti.append(f"SMTP {self.smtp}")
+        if self.http is not None:
+            parti.append(f"HTTP {self.http}")
         return " · ".join(filter(None, parti))
 
     @property
@@ -97,7 +100,10 @@ GOOGLE_AUTH_FAILED = Diagnostica(
     "GOOGLE_AUTH_FAILED",
     "Google",
     "Autenticazione Google fallita",
-    "Verificare provider WIF, identità del service account e autorizzazione OIDC del workflow.",
+    "Verificare WIF/OIDC e le credenziali temporanee external_account. "
+    "Controllare GCP_PROJECT_ID, GCP_WORKLOAD_IDENTITY_PROVIDER e GCP_SERVICE_ACCOUNT "
+    "nell'Environment preproduction, il permesso id-token: write e il binding "
+    "roles/iam.workloadIdentityUser sul service account.",
 )
 GOOGLE_SHEETS_ERROR = Diagnostica(
     "GOOGLE_SHEETS_ERROR",
@@ -161,18 +167,32 @@ def diagnostica_google(
         errori_auth = (ErroreCredenzialiGoogle,)
 
     causa: BaseException | None = exc
-    natura = ""
+    http = None
     while causa is not None:
         status = getattr(getattr(causa, "resp", None), "status", None)
-        if isinstance(causa, errori_auth) or status == 401:
-            return replace(GOOGLE_AUTH_FAILED, fase=fase)
-        if isinstance(status, int):
-            if fallback is RUNTIME_ERROR:
-                fallback = GOOGLE_SHEETS_ERROR
-            if status in (408, 429) or 500 <= status < 600:
-                natura = "temporaneo"
+        if isinstance(status, int) and 400 <= status < 600:
+            http = int(status)
+        if isinstance(causa, errori_auth) or http == 401:
+            return replace(GOOGLE_AUTH_FAILED, fase=fase, http=http)
         causa = causa.__cause__
-    return replace(fallback, fase=fase, natura=natura)
+    if http is not None and fallback is RUNTIME_ERROR:
+        fallback = GOOGLE_SHEETS_ERROR
+    temporaneo = http in (408, 429) or (http is not None and http >= 500)
+    if temporaneo and fallback.componente == GOOGLE_SHEETS_ERROR.componente:
+        azione = (
+            "Verificare la frequenza delle richieste e le quote di Google Sheets."
+            if http == 429
+            else "Verificare la disponibilità di Google Sheets."
+        )
+        fallback = replace(
+            fallback,
+            titolo=(
+                "Errore temporaneo di Google Sheets"
+                if fallback is GOOGLE_SHEETS_ERROR else fallback.titolo
+            ),
+            azione=f"{azione} Attendere e ripetere il controllo senza invio con check.",
+        )
+    return replace(fallback, fase=fase, http=http, natura="temporaneo" if temporaneo else "")
 
 
 def scrivi_riepilogo(markdown: str) -> bool:
