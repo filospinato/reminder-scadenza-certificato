@@ -65,6 +65,8 @@ def run(ambiente: Mapping[str, str]) -> int:
             "smtp_checked": False,
             "pii_in_output": False,
         }
+        if d.http is not None:
+            payload["http_status"] = d.http
         if not isinstance(exc, ErrorePreflightGoogle):
             tipi_pubblici = (RuntimeError, ValueError, TypeError, TimeoutError, OSError)
             payload["detail"] = type(exc).__name__ if type(exc) in tipi_pubblici else d.codice

@@ -6,6 +6,8 @@ Questo documento registra soltanto i delta funzionali delle release. Evidenze di
 
 ### Diagnostica operativa
 
+- Le letture iniziali di Google Sheets, il preflight e l’anteprima amministrativa ritentano gli errori temporanei con attese limitate. Le scritture conservano le regole precedenti.
+- Actions mostra il codice HTTP disponibile e la fase di avvio. Le indicazioni distinguono autenticazione WIF/OIDC, quote, errori temporanei e problemi di configurazione. Il preflight distingue una CONFIG illeggibile da una non valida.
 - La produzione attiva verifica l’autenticazione SMTP prima delle prenotazioni, anche quando non ci sono nuove notifiche. Un guasto di servizio ferma il batch e preserva i tentativi disponibili.
 - Log, annotazioni Actions e riepilogo del run indicano componente, ambito, causa, fase, eventuale codice SMTP e intervento. La scadenza della password richiede un’indicazione esplicita del server.
 - DASHBOARD, ANOMALIE e NOTIFICHE riportano le diagnosi nelle colonne esistenti. Le prenotazioni interrotte per mancata consegna certa a causa del servizio possono riutilizzare il tentativo. Gli esiti incerti richiedono revisione manuale.

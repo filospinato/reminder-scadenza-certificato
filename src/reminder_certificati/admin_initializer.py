@@ -15,6 +15,7 @@ from .admin_schema import (
     configurazione_iniziale_sicura,
     crea_schema_amministrativo,
 )
+from .google_reads import esegui_lettura_google
 
 
 class ErroreInizializzazioneFoglio(RuntimeError):
@@ -439,10 +440,11 @@ class TrasportoStrutturaGoogleApi:
         self,
         spreadsheet_id: str,
     ) -> tuple[tuple[int, int, str], ...]:
-        risposta = self.servizio.spreadsheets().get(
+        richiesta = self.servizio.spreadsheets().get(
             spreadsheetId=spreadsheet_id,
             fields="sheets(properties(sheetId,title,index))",
-        ).execute()
+        )
+        risposta = esegui_lettura_google(richiesta)
         if not isinstance(risposta, Mapping):
             raise ErroreInizializzazioneFoglio("risposta metadata non valida")
         sheets = risposta.get("sheets", [])
@@ -470,11 +472,12 @@ class TrasportoStrutturaGoogleApi:
         spreadsheet_id: str,
         intervallo_a1: str,
     ) -> Sequence[Sequence[Any]]:
-        risposta = self.servizio.spreadsheets().values().get(
+        richiesta = self.servizio.spreadsheets().values().get(
             spreadsheetId=spreadsheet_id,
             range=intervallo_a1,
             majorDimension="ROWS",
-        ).execute()
+        )
+        risposta = esegui_lettura_google(richiesta)
         if not isinstance(risposta, Mapping):
             raise ErroreInizializzazioneFoglio("risposta values non valida")
         valori = risposta.get("values", [])
